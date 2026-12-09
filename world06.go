@@ -21,6 +21,7 @@ const emptyGrace = 5 * time.Minute
 const carLifetime = 12 * time.Second
 
 type worldSession struct {
+	preview     *previewWorld
 	seats09     map[uint64]seatObservation09
 	registry    *registry08
 	started     time.Time
@@ -41,6 +42,7 @@ type DedicatedService struct {
 	extended     bool
 	registryMode bool
 	seatMode09   bool
+	previewMode  bool
 	worlds       map[*groupRoom]*worldSession // protected by sessions.mu
 }
 
@@ -58,6 +60,11 @@ func NewSeatTestService09() *DedicatedService {
 	s.seatMode09 = true
 	return s
 }
+func NewWorldPreviewService() *DedicatedService {
+	s := NewSeatTestService09()
+	s.previewMode = true
+	return s
+}
 func (s *DedicatedService) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	health, path, version := dedicatedHealth, dedicatedPath, "v2"
 	if s.extended {
@@ -68,6 +75,9 @@ func (s *DedicatedService) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	if s.seatMode09 {
 		health, path, version = seatHealth09, seatPath09, "v5"
+	}
+	if s.previewMode {
+		health, path, version = previewHealth, previewPath, "v6-preview"
 	}
 	if r.URL.Path == health && r.Method == "GET" {
 		w.Header().Set("Cache-Control", "no-store")
@@ -134,6 +144,9 @@ func (s *DedicatedService) admit(hello string, now time.Time) (Code, *groupRoom,
 	}
 	// Per-room monotonic IDs are never recycled, even after reconnecting.
 	w := s.worlds[r]
+	if s.previewMode && w.preview == nil {
+		w.preview = &previewWorld{sim: NewSim()}
+	}
 	if s.registryMode && w.registry == nil {
 		w.registry = newRegistry08(now)
 	}
@@ -196,6 +209,12 @@ func (s *DedicatedService) ingest(w *worldSession, m *groupMember, b []byte, now
 	}
 	if w.registry != nil && clip == 249 {
 		w.registry.road(m, b, now)
+		if w.preview != nil {
+			car := w.registry.latest[m.id]
+			if car.last.Equal(now) {
+				w.preview.carAt(car)
+			}
+		}
 		return
 	}
 	if s.extended && clip == ambientCar07 {
@@ -257,6 +276,9 @@ func (s *DedicatedService) ingest(w *worldSession, m *groupMember, b []byte, now
 		binary.BigEndian.PutUint32(w.fixture[16:], math.Float32bits(float32(xyz(b, 16)+2.8*math.Cos(rad)-2*math.Sin(rad))))
 		binary.BigEndian.PutUint32(w.fixture[20:], math.Float32bits(float32(xyz(b, 20)+2.8*math.Sin(rad)+2*math.Cos(rad))))
 		w.hasFixture = groupValidPose(w.fixture[:])
+		if w.preview != nil && w.hasFixture {
+			w.preview.npcAt(xyz(w.fixture[:], 16), xyz(w.fixture[:], 20), xyz(w.fixture[:], 24), xyz(w.fixture[:], 28))
+		}
 	}
 }
 func (s *DedicatedService) handle(ws *websocket.Conn) {
@@ -319,7 +341,7 @@ func (s *DedicatedService) flush(ws *websocket.Conn, r *groupRoom, w *worldSessi
 	var lastWorld time.Time
 	var pulse uint32
 	var scope Receiver
-	var buf [maxWorldFrame + 2*ambientMax07*payloadSize + GroupMax*payloadSize]byte
+	var buf [maxWorldFrame + 2*ambientMax07*payloadSize + (GroupMax+1)*payloadSize]byte
 	for {
 		var now time.Time
 		select {
@@ -348,7 +370,9 @@ func (s *DedicatedService) flush(ws *websocket.Conn, r *groupRoom, w *worldSessi
 			pulse++
 			cp := w.clock(now)
 			frame = append(frame, cp[:]...)
-			if w.hasFixture {
+			if w.preview != nil {
+				frame = w.preview.appendFrame(frame, self, now, pulse)
+			} else if w.hasFixture {
 				p := w.fixture
 				binary.BigEndian.PutUint32(p[12:], pulse)
 				frame = append(frame, p[:]...)

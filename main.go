@@ -22,6 +22,9 @@ func main() {
 	mux.Handle("/v3/", NewExtendedService())
 	mux.Handle("/v4/", NewRegistryService())
 	mux.Handle("/v5/", NewSeatTestService09())
+	preview := NewWorldPreviewService()
+	mux.Handle(previewPath, preview)
+	mux.Handle(previewHealth, preview)
 	s := &http.Server{Addr: addr, Handler: mux, ReadHeaderTimeout: 5 * time.Second, MaxHeaderBytes: 8192}
 	log.Print("VI Buddy group relay starting")
 	log.Fatal(s.ListenAndServe())
