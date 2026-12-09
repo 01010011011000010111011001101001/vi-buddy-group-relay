@@ -2,6 +2,8 @@ package main
 
 import (
 	"encoding/binary"
+	"errors"
+	"log"
 	"math"
 	"strconv"
 	"time"
@@ -36,11 +38,47 @@ func NewSeatDriveLabService() *DedicatedService {
 }
 
 type cabin12 struct {
-	moving    bool
-	passenger bool
-	world     *World
-	model, id uint64
-	last      time.Time
+	moving     bool
+	passenger  bool
+	buffered   bool
+	driveTally driveTally
+	world      *World
+	model, id  uint64
+	last       time.Time
+}
+
+type driveTally struct {
+	start                                                      time.Time
+	accepted, stale, poseGap, grant, distance, sequence, other uint64
+}
+
+func (d *driveTally) add(now time.Time, category string) {
+	if d.start.IsZero() {
+		d.start = now
+	}
+	switch category {
+	case "ok":
+		d.accepted++
+	case "stale":
+		d.stale++
+	case "pose-gap":
+		d.poseGap++
+	case "grant":
+		d.grant++
+	case "distance":
+		d.distance++
+	case "sequence":
+		d.sequence++
+	default:
+		d.other++
+	}
+	if now.Sub(d.start) >= 10*time.Second {
+		if d.stale+d.poseGap+d.grant+d.distance+d.sequence+d.other > 0 {
+			log.Printf("sixm drive window accepted=%d stale_pose=%d pose_gap=%d driver_grant=%d distance=%d sequence=%d other=%d",
+				d.accepted, d.stale, d.poseGap, d.grant, d.distance, d.sequence, d.other)
+		}
+		*d = driveTally{start: now}
+	}
 }
 
 func (c *cabin12) advance(now time.Time) {
@@ -57,11 +95,16 @@ func (c *cabin12) advance(now time.Time) {
 	}
 }
 func (c *cabin12) receive(r *worldSession, m *groupMember, b []byte, now time.Time) {
-	if m.rev == 0 || now.Sub(m.lastInput) > time.Second ||
-		binary.BigEndian.Uint32(b[40:]) != 6 {
+	clip := binary.BigEndian.Uint32(b[48:])
+	if binary.BigEndian.Uint32(b[40:]) != 6 {
 		return
 	}
-	clip := binary.BigEndian.Uint32(b[48:])
+	if m.rev == 0 || now.Sub(m.lastInput) > time.Second {
+		if c.buffered && clip == DriveMotion {
+			c.driveTally.add(now, "stale")
+		}
+		return
+	}
 	seat := -1
 	value, op := binary.BigEndian.Uint64(b[32:]), binary.BigEndian.Uint32(b[44:])
 	switch binary.BigEndian.Uint32(b[52:]) {
@@ -78,15 +121,42 @@ func (c *cabin12) receive(r *worldSession, m *groupMember, b []byte, now time.Ti
 	a := strconv.FormatUint(m.id, 10)
 	p := Vec3{X: xyz(m.latest[:], 16), Y: xyz(m.latest[:], 20), Z: xyz(m.latest[:], 24)}
 	if clip == DriveMotion {
-		if !c.moving || c.id == 0 || distance07(m.latest[:], b) > 8*8 {
+		if !c.moving || c.id == 0 {
+			return
+		}
+		if distance07(m.latest[:], b) > 8*8 {
+			if c.buffered {
+				c.driveTally.add(now, "pose-gap")
+			}
 			return
 		}
 		lease, ok := r.sharedLease[m.id]
 		if !ok {
+			if c.buffered {
+				c.driveTally.add(now, "grant")
+			}
 			return
 		}
-		_ = c.world.PublishObservedDrive(a, c.id, lease.Token, value, binary.BigEndian.Uint32(b[12:]),
+		publish := c.world.PublishObservedDrive
+		if c.buffered {
+			publish = c.world.PublishBufferedDrive
+		}
+		err := publish(a, c.id, lease.Token, value, binary.BigEndian.Uint32(b[12:]),
 			Vec3{X: xyz(b, 16), Y: xyz(b, 20), Z: xyz(b, 24)}, xyz(b, 28), now)
+		if c.buffered {
+			category := "other"
+			switch {
+			case err == nil:
+				category = "ok"
+			case errors.Is(err, DriveGrant):
+				category = "grant"
+			case errors.Is(err, DriveDistance):
+				category = "distance"
+			case errors.Is(err, ErrSequence):
+				category = "sequence"
+			}
+			c.driveTally.add(now, category)
+		}
 		return
 	}
 	switch op {
@@ -146,8 +216,25 @@ func (c *cabin12) frames(w *worldSession, out []byte, m *groupMember, now time.T
 	snap := c.world.Snapshot()
 	for _, e := range snap.Entities {
 		d := math.Hypot(math.Hypot(e.Position.X-xyz(m.latest[:], 16), e.Position.Y-xyz(m.latest[:], 20)), e.Position.Z-xyz(m.latest[:], 24))
-		if e.ID != c.id || d > 60 {
+		if e.ID != c.id {
 			continue
+		}
+		if d > 60 {
+			// A confirmed occupant still needs the exact car and its roster
+			// when their avatar position momentarily trails the car stream.
+			seated := false
+			if c.buffered {
+				actor := strconv.FormatUint(m.id, 10)
+				for _, st := range e.Seats {
+					if st.Actor == actor && (st.Phase == Seated || st.Phase == Exiting) {
+						seated = true
+						break
+					}
+				}
+			}
+			if !seated {
+				continue
+			}
 		}
 		car := worldPacket(249, c.model, sharedCarID, pulse)
 		if c.moving && math.Abs(e.Speed) > .5 {

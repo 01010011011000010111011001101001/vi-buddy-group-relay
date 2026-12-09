@@ -99,6 +99,7 @@ type record struct {
 	nativeMode                bool
 	observedAt                time.Time
 	observedSeq               uint32
+	observedCredit            float64
 	cabin                     [MaxSharedSeats]SeatState
 	entity                    SimEntity
 	owner                     string
@@ -269,6 +270,7 @@ func release(r *record) {
 	r.input = ControlInput{}
 	r.observedAt = time.Time{}
 	r.observedSeq = 0
+	r.observedCredit = 0
 	if r.nativeMode {
 		r.entity.Speed = 0
 	}

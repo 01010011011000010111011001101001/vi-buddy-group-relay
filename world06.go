@@ -115,7 +115,7 @@ func (s *DedicatedService) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		health, path, version = trafficHealth, trafficPath, "v9-traffic-lab"
 	}
 	if s.emptyWorld {
-		health, path, version = emptyWorldHealth, emptyWorldPath, "v12-empty-world-lab"
+		health, path, version = emptyWorldHealth, emptyWorldPath, "v12-empty-world-drive-buffer"
 	}
 	if r.URL.Path == health && r.Method == "GET" {
 		w.Header().Set("Cache-Control", "no-store")
@@ -192,7 +192,7 @@ func (s *DedicatedService) admit(hello string, now time.Time) (Code, *groupRoom,
 		w.seats09 = make(map[uint64]seatObservation09)
 	}
 	if s.sharedCabin && w.cabin == nil {
-		w.cabin = &cabin12{world: NewSim(), moving: s.driveLab, passenger: s.seatDriveLab}
+		w.cabin = &cabin12{world: NewSim(), moving: s.driveLab, passenger: s.seatDriveLab, buffered: s.emptyWorld}
 		w.sharedLease = map[uint64]SimLease{}
 	}
 	if s.trafficLab && w.traffic == nil {
@@ -380,6 +380,7 @@ func (s *DedicatedService) handle(ws *websocket.Conn) {
 	go s.flush(ws, r, w, m, done)
 	var lastPose, lastAsset, lastDriver, lastSeat, lastDrive, lastTraffic, lastTrafficControl time.Time
 	trafficCredit := float64(32)
+	driveCredit := 6.0
 	var lastCabinOp [6]time.Time
 	for {
 		_ = ws.SetReadDeadline(time.Now().Add(35 * time.Second))
@@ -416,6 +417,19 @@ func (s *DedicatedService) handle(ws *websocket.Conn) {
 			gate, limit = &lastCabinOp[op], 15*time.Millisecond
 		}
 		if s.driveLab && clip == DriveMotion {
+			if s.emptyWorld {
+				// A bounded burst permits legitimate snapshots that arrive
+				// together without raising the sustained inbound rate.
+				if !lastDrive.IsZero() {
+					driveCredit = min(6., driveCredit+now.Sub(lastDrive).Seconds()*40.)
+				}
+				lastDrive = now
+				if driveCredit >= 1. {
+					driveCredit--
+					s.ingest(w, m, b, now)
+				}
+				continue
+			}
 			gate, limit = &lastDrive, 10*time.Millisecond
 		}
 		if s.trafficLab && clip == TrafficControl {
