@@ -9,11 +9,14 @@ import (
 
 const sharedPath = "/v8/world"
 const drivePath = "/v10/world"
+const seatDrivePath = "/v11/world"
+const seatDriveHealth = "/v11/healthz"
 const DriveMotion = 243
 const sharedCarID = uint64(5) << 60
 const sharedLocal = 244
 const sharedRemote = 245
 const sharedInput = 246
+const passengerSeatCode = 0x3f800000 // anim_phase float32(1); zero means driver.
 
 func NewSharedCabinService() *DedicatedService {
 	s := NewWorldPreviewService()
@@ -26,9 +29,15 @@ func NewDriveLabService() *DedicatedService {
 	s.driveLab = true
 	return s
 }
+func NewSeatDriveLabService() *DedicatedService {
+	s := NewDriveLabService()
+	s.seatDriveLab = true
+	return s
+}
 
 type cabin12 struct {
 	moving    bool
+	passenger bool
 	world     *World
 	model, id uint64
 	last      time.Time
@@ -49,14 +58,26 @@ func (c *cabin12) advance(now time.Time) {
 }
 func (c *cabin12) receive(r *worldSession, m *groupMember, b []byte, now time.Time) {
 	if m.rev == 0 || now.Sub(m.lastInput) > time.Second ||
-		binary.BigEndian.Uint32(b[40:]) != 6 || binary.BigEndian.Uint32(b[52:]) != 0 {
+		binary.BigEndian.Uint32(b[40:]) != 6 {
+		return
+	}
+	clip := binary.BigEndian.Uint32(b[48:])
+	seat := -1
+	value, op := binary.BigEndian.Uint64(b[32:]), binary.BigEndian.Uint32(b[44:])
+	switch binary.BigEndian.Uint32(b[52:]) {
+	case 0:
+	case passengerSeatCode:
+		if !c.passenger || clip != sharedInput || op < 3 || op > 5 {
+			return
+		}
+		seat = 0
+	default:
 		return
 	}
 	c.advance(now)
 	a := strconv.FormatUint(m.id, 10)
 	p := Vec3{X: xyz(m.latest[:], 16), Y: xyz(m.latest[:], 20), Z: xyz(m.latest[:], 24)}
-	value, op := binary.BigEndian.Uint64(b[32:]), binary.BigEndian.Uint32(b[44:])
-	if binary.BigEndian.Uint32(b[48:]) == DriveMotion {
+	if clip == DriveMotion {
 		if !c.moving || c.id == 0 || distance07(m.latest[:], b) > 8*8 {
 			return
 		}
@@ -75,22 +96,40 @@ func (c *cabin12) receive(r *worldSession, m *groupMember, b []byte, now time.Ti
 		}
 		// A deliberately placed, server-owned lab fixture. Do not adopt or
 		// alter the exemplar Story Mode car from which the model was sampled.
+		seats := 1
+		if c.passenger {
+			seats = 2
+		}
 		e, err := c.world.Spawn("server", SpawnRequest{SimKind: SimVehicle,
-			Model: "shared-cabin", SharedSeats: 1, Position: Vec3{X: xyz(b, 16), Y: xyz(b, 20), Z: xyz(b, 24)}, Heading: xyz(b, 28)})
+			Model: "shared-cabin", SharedSeats: seats, Position: Vec3{X: xyz(b, 16), Y: xyz(b, 20), Z: xyz(b, 24)}, Heading: xyz(b, 28)})
 		if err == nil {
 			c.model, c.id = value, e.ID
 		}
 	case 2:
 		if value == sharedCarID && c.id != 0 {
-			_, _ = c.world.BeginEnter(a, c.id, -1, p)
+			if c.passenger {
+				_, _ = c.world.BeginEnterAvailable(a, c.id, p)
+			} else {
+				_, _ = c.world.BeginEnter(a, c.id, -1, p)
+			}
 		}
 	case 3:
 		if value == sharedCarID && c.id != 0 {
-			_, _ = c.world.BeginExit(a, c.id, -1)
+			if c.passenger {
+				_, _ = c.world.BeginObservedExit(a, c.id, seat)
+			} else {
+				_, _ = c.world.BeginExit(a, c.id, -1)
+			}
 		}
 	case 4, 5:
 		if value != 0 && c.id != 0 {
-			lease, err := c.world.FinishSeat(a, c.id, -1, value, op == 4)
+			var lease *SimLease
+			var err error
+			if c.passenger {
+				lease, err = c.world.FinishObservedSeat(a, c.id, seat, value, op == 4)
+			} else {
+				lease, err = c.world.FinishSeat(a, c.id, -1, value, op == 4)
+			}
 			if err == nil && lease != nil {
 				// Lease tokens stay server-side. The client presents the current confirmed cue.
 				r.sharedLease[m.id] = *lease
@@ -133,12 +172,18 @@ func (c *cabin12) frames(w *worldSession, out []byte, m *groupMember, now time.T
 			case Exiting:
 				ph = 3
 			}
+			var seatCode uint32
+			if c.passenger && st.Seat == 0 {
+				seatCode = passengerSeatCode
+			}
 			if id == m.id {
 				binary.BigEndian.PutUint64(own[32:], st.Cue)
 				binary.BigEndian.PutUint32(own[44:], ph)
+				binary.BigEndian.PutUint32(own[52:], seatCode)
 			} else {
 				x := worldPacket(sharedRemote, st.Cue, id, pulse)
 				binary.BigEndian.PutUint32(x[44:], ph)
+				binary.BigEndian.PutUint32(x[52:], seatCode)
 				out = append(out, x[:]...)
 			}
 			if !c.moving && (st.Phase == Seated || st.Phase == Exiting) {

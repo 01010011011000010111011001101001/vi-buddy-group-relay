@@ -51,6 +51,7 @@ type DedicatedService struct {
 	repairMode   bool
 	sharedCabin  bool
 	driveLab     bool
+	seatDriveLab bool
 	trafficLab   bool
 	worlds       map[*groupRoom]*worldSession // protected by sessions.mu
 }
@@ -105,6 +106,9 @@ func (s *DedicatedService) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	if s.driveLab {
 		health, path, version = "/v10/healthz", drivePath, "v10-handoff-lab"
+	}
+	if s.seatDriveLab {
+		health, path, version = seatDriveHealth, seatDrivePath, "v11-passenger-seat-lab"
 	}
 	if s.trafficLab {
 		health, path, version = trafficHealth, trafficPath, "v9-traffic-lab"
@@ -184,7 +188,7 @@ func (s *DedicatedService) admit(hello string, now time.Time) (Code, *groupRoom,
 		w.seats09 = make(map[uint64]seatObservation09)
 	}
 	if s.sharedCabin && w.cabin == nil {
-		w.cabin = &cabin12{world: NewSim(), moving: s.driveLab}
+		w.cabin = &cabin12{world: NewSim(), moving: s.driveLab, passenger: s.seatDriveLab}
 		w.sharedLease = map[uint64]SimLease{}
 	}
 	if s.trafficLab && w.traffic == nil {
