@@ -101,7 +101,7 @@ func (t *traffic13) receive(r *groupRoom, m *groupMember, b []byte, now time.Tim
 		return
 	}
 	t.elect(r, now)
-	if m.id != t.source || model == 0 || distance07(m.latest[:], b) > 70*70 {
+	if m.id != t.source || (model == 0 && marker != TrafficDriver) || distance07(m.latest[:], b) > 70*70 {
 		return
 	}
 	token := binary.BigEndian.Uint32(b[44:])

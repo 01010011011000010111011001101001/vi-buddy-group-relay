@@ -5,6 +5,7 @@ import (
 	"errors"
 	"math"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
@@ -23,6 +24,8 @@ const carLifetime = 12 * time.Second
 type worldSession struct {
 	traffic     *traffic13
 	trafficRoom *groupRoom
+	cabin       *cabin12
+	sharedLease map[uint64]SimLease
 	preview     *previewWorld
 	seats09     map[uint64]seatObservation09
 	registry    *registry08
@@ -40,13 +43,15 @@ type worldVehicle struct {
 	expires time.Time
 }
 type DedicatedService struct {
-	trafficLab   bool
 	sessions     *GroupService
 	extended     bool
 	registryMode bool
 	seatMode09   bool
 	previewMode  bool
 	repairMode   bool
+	sharedCabin  bool
+	driveLab     bool
+	trafficLab   bool
 	worlds       map[*groupRoom]*worldSession // protected by sessions.mu
 }
 
@@ -94,6 +99,12 @@ func (s *DedicatedService) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	if s.repairMode {
 		health, path, version = repairHealth, repairPath, "v7-repair"
+	}
+	if s.sharedCabin {
+		health, path, version = "/v8/healthz", sharedPath, "v8-shared-cabin-lab"
+	}
+	if s.driveLab {
+		health, path, version = "/v10/healthz", drivePath, "v10-handoff-lab"
 	}
 	if s.trafficLab {
 		health, path, version = trafficHealth, trafficPath, "v9-traffic-lab"
@@ -172,6 +183,10 @@ func (s *DedicatedService) admit(hello string, now time.Time) (Code, *groupRoom,
 	if s.seatMode09 && w.seats09 == nil {
 		w.seats09 = make(map[uint64]seatObservation09)
 	}
+	if s.sharedCabin && w.cabin == nil {
+		w.cabin = &cabin12{world: NewSim(), moving: s.driveLab}
+		w.sharedLease = map[uint64]SimLease{}
+	}
 	if s.trafficLab && w.traffic == nil {
 		w.traffic = newTraffic13()
 		w.trafficRoom = r
@@ -194,6 +209,10 @@ func (s *DedicatedService) remove(r *groupRoom, w *worldSession, m *groupMember,
 	defer s.sessions.mu.Unlock()
 	delete(r.members, m.id)
 	delete(w.seats09, m.id)
+	if w.cabin != nil {
+		w.cabin.world.Disconnect(strconv.FormatUint(m.id, 10))
+		delete(w.sharedLease, m.id)
+	}
 	if w.registry != nil {
 		w.registry.leave(m)
 	}
@@ -228,6 +247,17 @@ func (s *DedicatedService) ingest(w *worldSession, m *groupMember, b []byte, now
 		if w.traffic != nil {
 			w.traffic.receive(w.trafficRoom, m, b, now)
 		}
+		return
+	}
+	if clip >= DriveMotion && clip <= sharedInput {
+		if (clip == sharedInput || clip == DriveMotion) && w.cabin != nil {
+			w.cabin.receive(w, m, b, now)
+		}
+		return
+	}
+	// Traffic rooms must not mint another proxy from the occupied-car feed.
+	// This also rejects already-shipped X-V6 clients' legacy transmissions.
+	if (s.sharedCabin || s.trafficLab) && (clip == SeatMarker09 || clip == 249) {
 		return
 	}
 	if clip == SeatMarker09 {
@@ -337,8 +367,9 @@ func (s *DedicatedService) handle(ws *websocket.Conn) {
 	done := make(chan struct{})
 	defer close(done)
 	go s.flush(ws, r, w, m, done)
-	var lastPose, lastAsset, lastDriver, lastSeat, lastTraffic, lastTrafficControl time.Time
-	credit := 32.
+	var lastPose, lastAsset, lastDriver, lastSeat, lastDrive, lastTraffic, lastTrafficControl time.Time
+	trafficCredit := float64(32)
+	var lastCabinOp [6]time.Time
 	for {
 		_ = ws.SetReadDeadline(time.Now().Add(35 * time.Second))
 		var b []byte
@@ -363,18 +394,30 @@ func (s *DedicatedService) handle(ws *websocket.Conn) {
 		if s.seatMode09 && clip == SeatMarker09 {
 			gate, limit = &lastSeat, 20*time.Millisecond
 		}
+		if s.sharedCabin && clip == sharedInput {
+			op := binary.BigEndian.Uint32(b[44:])
+			if op == 0 || op >= uint32(len(lastCabinOp)) {
+				continue
+			}
+			gate, limit = &lastCabinOp[op], 15*time.Millisecond
+		}
+		if s.driveLab && clip == DriveMotion {
+			gate, limit = &lastDrive, 10*time.Millisecond
+		}
 		if s.trafficLab && clip == TrafficControl {
 			gate, limit = &lastTrafficControl, 20*time.Millisecond
 		}
 		if s.trafficLab && (clip == TrafficCar || clip == TrafficDriver || clip == TrafficWalker) {
+			// Bounded burst: one car and one driver per observed slot.
 			if !lastTraffic.IsZero() {
-				credit = min(32., credit+now.Sub(lastTraffic).Seconds()*225)
+				trafficCredit = min(32., trafficCredit+now.Sub(lastTraffic).Seconds()*225)
 			}
 			lastTraffic = now
-			if credit >= 1 {
-				credit--
-				s.ingest(w, m, b, now)
+			if trafficCredit < 1 {
+				continue
 			}
+			trafficCredit--
+			s.ingest(w, m, b, now)
 			continue
 		}
 		if !gate.IsZero() && now.Sub(*gate) < limit {
@@ -431,7 +474,7 @@ func (s *DedicatedService) flush(ws *websocket.Conn, r *groupRoom, w *worldSessi
 			if s.extended {
 				frame = w.appendAmbient(frame, self, now, pulse)
 			}
-			if w.registry != nil && !s.repairMode {
+			if w.registry != nil && !s.repairMode && !s.trafficLab {
 				carFrom := len(frame)
 				frame = w.registry.appendCars(frame, self, &scope, now, pulse)
 				if s.seatMode09 {
@@ -450,7 +493,10 @@ func (s *DedicatedService) flush(ws *websocket.Conn, r *groupRoom, w *worldSessi
 				}
 			}
 		}
-		if s.repairMode && w.registry != nil {
+		if w.cabin != nil {
+			carPulse++
+			frame = w.cabin.frames(w, frame, self, now, carPulse)
+		} else if s.repairMode && w.registry != nil {
 			// A 40ms latest-state window for registry cars and their matching
 			// links, independent of clock and scripted-NPC traffic. Keep the
 			// car and seat in the same scoped batch, in that order.

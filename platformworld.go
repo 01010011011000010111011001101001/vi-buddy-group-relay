@@ -49,12 +49,13 @@ type Vec3 struct {
 }
 
 type SpawnRequest struct {
-	SimKind  SimKind `json:"kind"`
-	Model    string  `json:"model"`
-	Position Vec3    `json:"position"`
-	Heading  float64 `json:"heading"`
-	Path     []Vec3  `json:"path,omitempty"`
-	Speed    float64 `json:"speed,omitempty"`
+	SharedSeats int     `json:"shared_seats,omitempty"`
+	SimKind     SimKind `json:"kind"`
+	Model       string  `json:"model"`
+	Position    Vec3    `json:"position"`
+	Heading     float64 `json:"heading"`
+	Path        []Vec3  `json:"path,omitempty"`
+	Speed       float64 `json:"speed,omitempty"`
 }
 
 type ControlInput struct {
@@ -75,16 +76,18 @@ type SimLease struct {
 }
 
 type SimEntity struct {
-	ID         uint64  `json:"id"`
-	SimKind    SimKind `json:"kind"`
-	Model      string  `json:"model"`
-	Position   Vec3    `json:"position"`
-	Heading    float64 `json:"heading"`
-	Speed      float64 `json:"speed"`
-	Controller string  `json:"controller,omitempty"`
-	Doors      uint8   `json:"doors"`
-	Engine     bool    `json:"engine"`
-	Lights     bool    `json:"lights"`
+	SharedSeats int         `json:"shared_seats,omitempty"`
+	Seats       []SeatState `json:"seats,omitempty"`
+	ID          uint64      `json:"id"`
+	SimKind     SimKind     `json:"kind"`
+	Model       string      `json:"model"`
+	Position    Vec3        `json:"position"`
+	Heading     float64     `json:"heading"`
+	Speed       float64     `json:"speed"`
+	Controller  string      `json:"controller,omitempty"`
+	Doors       uint8       `json:"doors"`
+	Engine      bool        `json:"engine"`
+	Lights      bool        `json:"lights"`
 }
 
 type Snapshot struct {
@@ -93,6 +96,10 @@ type Snapshot struct {
 }
 
 type record struct {
+	nativeMode                bool
+	observedAt                time.Time
+	observedSeq               uint32
+	cabin                     [MaxSharedSeats]SeatState
 	entity                    SimEntity
 	owner                     string
 	path                      []Vec3 // owned immutable copy, includes the spawn point
@@ -103,9 +110,9 @@ type record struct {
 }
 
 type World struct {
-	mu                      sync.Mutex
-	tick, entityID, leaseID uint64
-	entities                map[uint64]*record
+	mu                             sync.Mutex
+	tick, entityID, leaseID, cueID uint64
+	entities                       map[uint64]*record
 }
 
 // NewSim creates an isolated, in-memory room world. Call Step once per tick from
@@ -131,7 +138,7 @@ func modelOK(s string) bool {
 	return true
 }
 func spawnOK(req SpawnRequest) bool {
-	if !modelOK(req.Model) || !req.Position.valid() ||
+	if req.SharedSeats < 0 || req.SharedSeats > MaxSharedSeats || (req.SharedSeats != 0 && req.SimKind != SimVehicle) || !modelOK(req.Model) || !req.Position.valid() ||
 		!(req.Heading >= 0 && req.Heading < 360) || len(req.Path) > MaxPathPoints {
 		return false
 	}
@@ -177,7 +184,7 @@ func (w *World) Spawn(owner string, req SpawnRequest) (SimEntity, error) {
 		return SimEntity{}, ErrCapacity
 	}
 	w.entityID++
-	e := SimEntity{ID: w.entityID, SimKind: req.SimKind, Model: req.Model, Position: req.Position, Heading: req.Heading}
+	e := SimEntity{ID: w.entityID, SimKind: req.SimKind, Model: req.Model, Position: req.Position, Heading: req.Heading, SharedSeats: req.SharedSeats}
 	r := &record{entity: e, owner: owner, pathSpeed: req.Speed, pathTo: 1}
 	if len(req.Path) > 0 {
 		r.path = make([]Vec3, len(req.Path)+1)
@@ -204,7 +211,7 @@ func (w *World) Acquire(actor string, id uint64) (SimLease, error) {
 	if r == nil {
 		return SimLease{}, ErrMissing
 	}
-	if r.entity.SimKind != SimVehicle {
+	if r.entity.SimKind != SimVehicle || r.entity.SharedSeats != 0 {
 		return SimLease{}, ErrInvalid
 	}
 	if r.token != 0 {
@@ -213,13 +220,25 @@ func (w *World) Acquire(actor string, id uint64) (SimLease, error) {
 		}
 		return SimLease{id, r.token, r.expires}, nil
 	}
+	for _, other := range w.entities {
+		for _, s := range other.cabin {
+			if s.Actor == actor {
+				return SimLease{}, ErrBusy
+			}
+		}
+	}
+	return w.grant(r, actor)
+}
+
+// Caller holds the world lock.
+func (w *World) grant(r *record, actor string) (SimLease, error) {
 	if w.leaseID >= maxWireInteger {
 		return SimLease{}, ErrCapacity
 	}
 	w.leaseID++
 	r.entity.Controller = actor
 	r.token, r.expires = w.leaseID, w.tick+leaseTicks
-	return SimLease{id, r.token, r.expires}, nil
+	return SimLease{r.entity.ID, r.token, r.expires}, nil
 }
 
 func (w *World) Input(actor string, id uint64, in ControlInput) error {
@@ -233,7 +252,8 @@ func (w *World) Input(actor string, id uint64, in ControlInput) error {
 	if r == nil {
 		return ErrMissing
 	}
-	if r.entity.Controller != actor || r.token != in.Token || w.tick >= r.expires {
+	if r.entity.Controller != actor || r.token != in.Token || w.tick >= r.expires ||
+		(r.entity.SharedSeats != 0 && r.cabin[0].Phase != Seated) || r.nativeMode {
 		return ErrForbidden
 	}
 	if in.Sequence <= r.input.Sequence {
@@ -247,6 +267,11 @@ func release(r *record) {
 	r.entity.Controller = ""
 	r.token, r.expires, r.lastInput = 0, 0, 0
 	r.input = ControlInput{}
+	r.observedAt = time.Time{}
+	r.observedSeq = 0
+	if r.nativeMode {
+		r.entity.Speed = 0
+	}
 }
 
 // Release is idempotent after the lease or target is gone. A stale lease
@@ -261,7 +286,7 @@ func (w *World) Release(actor string, id, token uint64) error {
 	if r == nil || r.token == 0 {
 		return nil
 	}
-	if r.entity.Controller != actor || r.token != token {
+	if r.entity.Controller != actor || r.token != token || r.entity.SharedSeats != 0 {
 		return ErrForbidden
 	}
 	release(r)
@@ -274,6 +299,11 @@ func (w *World) Disconnect(actor string) {
 	for _, r := range w.entities {
 		if r.entity.Controller == actor && r.token != 0 {
 			release(r)
+		}
+		for i := range r.cabin {
+			if r.cabin[i].Actor == actor {
+				r.cabin[i] = SeatState{}
+			}
 		}
 	}
 }
@@ -289,6 +319,11 @@ func (w *World) Remove(actor string, id uint64) error {
 	if r := w.entities[id]; r != nil {
 		if r.owner != actor {
 			return ErrForbidden
+		}
+		for _, s := range r.cabin {
+			if s.Actor != "" {
+				return ErrBusy
+			}
 		}
 		delete(w.entities, id)
 	}
@@ -310,10 +345,19 @@ func approach(x, target, amount float64) float64 {
 }
 func (r *record) drive(now uint64) {
 	e := &r.entity
+	r.expireCabin(now)
 	if r.token != 0 && now >= r.expires {
 		release(r)
+		r.cabin[0] = SeatState{}
 	}
-	if r.token == 0 || r.input.Sequence == 0 || now-r.lastInput > inputTicks {
+	if r.nativeMode {
+		if r.token == 0 || now-r.lastInput > inputTicks {
+			e.Speed = 0
+		}
+		return
+	}
+	if r.token == 0 || r.input.Sequence == 0 || now-r.lastInput > inputTicks ||
+		(e.SharedSeats != 0 && r.cabin[0].Phase != Seated) {
 		e.Speed = approach(e.Speed, 0, 20*TickSeconds)
 	} else {
 		in := r.input
@@ -372,7 +416,13 @@ func (r *record) walk() {
 func (w *World) snapshotLocked() Snapshot {
 	s := Snapshot{Tick: w.tick, Entities: make([]SimEntity, 0, len(w.entities))}
 	for _, r := range w.entities {
-		s.Entities = append(s.Entities, r.entity)
+		e := r.entity
+		for _, seat := range r.cabin {
+			if seat.Actor != "" {
+				e.Seats = append(e.Seats, seat)
+			}
+		}
+		s.Entities = append(s.Entities, e)
 	}
 	sort.Slice(s.Entities, func(i, j int) bool { return s.Entities[i].ID < s.Entities[j].ID })
 	return s
