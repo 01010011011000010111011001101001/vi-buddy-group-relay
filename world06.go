@@ -21,6 +21,7 @@ const emptyGrace = 5 * time.Minute
 const carLifetime = 12 * time.Second
 
 type worldSession struct {
+	registry    *registry08
 	started     time.Time
 	empty       time.Time
 	cars        map[uint64]worldVehicle
@@ -35,19 +36,28 @@ type worldVehicle struct {
 	expires time.Time
 }
 type DedicatedService struct {
-	sessions *GroupService
-	extended bool
-	worlds   map[*groupRoom]*worldSession // protected by sessions.mu
+	sessions     *GroupService
+	extended     bool
+	registryMode bool
+	worlds       map[*groupRoom]*worldSession // protected by sessions.mu
 }
 
 func NewDedicatedService() *DedicatedService {
 	return &DedicatedService{sessions: NewGroupService(), worlds: make(map[*groupRoom]*worldSession)}
 }
 func NewExtendedService() *DedicatedService { s := NewDedicatedService(); s.extended = true; return s }
+func NewRegistryService() *DedicatedService {
+	s := NewDedicatedService()
+	s.registryMode = true
+	return s
+}
 func (s *DedicatedService) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	health, path, version := dedicatedHealth, dedicatedPath, "v2"
 	if s.extended {
 		health, path, version = "/v3/healthz", "/v3/world", "v3"
+	}
+	if s.registryMode {
+		health, path, version = registryHealth, registryPath, "v4"
 	}
 	if r.URL.Path == health && r.Method == "GET" {
 		w.Header().Set("Cache-Control", "no-store")
@@ -114,8 +124,18 @@ func (s *DedicatedService) admit(hello string, now time.Time) (Code, *groupRoom,
 	}
 	// Per-room monotonic IDs are never recycled, even after reconnecting.
 	w := s.worlds[r]
+	if s.registryMode && w.registry == nil {
+		w.registry = newRegistry08(now)
+	}
 	w.serial++
 	m := &groupMember{id: uint64(w.serial)}
+	if w.registry != nil {
+		a, e := w.registry.state.Join()
+		if e != nil {
+			return code, nil, nil, nil, e
+		}
+		w.registry.actors[m.id] = a
+	}
 	r.members[m.id] = m
 	w.empty = time.Time{}
 	return code, r, w, m, nil
@@ -124,6 +144,9 @@ func (s *DedicatedService) remove(r *groupRoom, w *worldSession, m *groupMember,
 	s.sessions.mu.Lock()
 	defer s.sessions.mu.Unlock()
 	delete(r.members, m.id)
+	if w.registry != nil {
+		w.registry.leave(m)
+	}
 	if len(r.members) == 0 {
 		w.empty = now
 	}
@@ -151,6 +174,10 @@ func (s *DedicatedService) ingest(w *worldSession, m *groupMember, b []byte, now
 	s.sessions.mu.Lock()
 	defer s.sessions.mu.Unlock()
 	clip := binary.BigEndian.Uint32(b[48:])
+	if w.registry != nil && clip == 249 {
+		w.registry.road(m, b, now)
+		return
+	}
 	if s.extended && clip == ambientCar07 {
 		w.observeAmbient(m, b, now)
 		return
@@ -193,6 +220,9 @@ func (s *DedicatedService) ingest(w *worldSession, m *groupMember, b []byte, now
 		return
 	}
 	m.lastInput = now
+	if w.registry != nil {
+		_ = w.registry.state.Observe(w.registry.actors[m.id], Vec{xyz(b, 16), xyz(b, 20), xyz(b, 24)})
+	}
 	m.rev++
 	copy(m.latest[:], b)
 	binary.BigEndian.PutUint64(m.latest[4:], m.id)
@@ -245,7 +275,7 @@ func (s *DedicatedService) handle(ws *websocket.Conn) {
 		now := time.Now()
 		clip := binary.BigEndian.Uint32(b[48:])
 		gate, limit := &lastPose, 5*time.Millisecond
-		if s.extended && (clip == 249 || clip == ambientCar07) {
+		if (s.extended || s.registryMode) && (clip == 249 || clip == ambientCar07) {
 			gate, limit = &lastAsset, 2*time.Millisecond
 		}
 		if s.extended && clip == ambientDriver07 {
@@ -265,6 +295,7 @@ func (s *DedicatedService) flush(ws *websocket.Conn, r *groupRoom, w *worldSessi
 	seen := map[uint64]uint64{}
 	var lastWorld time.Time
 	var pulse uint32
+	var scope Receiver
 	var buf [maxWorldFrame + 2*ambientMax07*payloadSize]byte
 	for {
 		var now time.Time
@@ -301,6 +332,9 @@ func (s *DedicatedService) flush(ws *websocket.Conn, r *groupRoom, w *worldSessi
 			}
 			if s.extended {
 				frame = w.appendAmbient(frame, self, now, pulse)
+			}
+			if w.registry != nil {
+				frame = w.registry.appendCars(frame, self, &scope, now, pulse)
 			}
 			for id, car := range w.cars {
 				if !now.Before(car.expires) {
