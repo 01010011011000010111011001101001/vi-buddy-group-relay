@@ -1,0 +1,22 @@
+package main
+
+import (
+	"log"
+	"net/http"
+	"os"
+	"time"
+)
+
+func main() {
+	port := os.Getenv("PORT")
+	if port == "" {
+		port = "8080"
+	}
+	addr := ":" + port
+	if os.Getenv("PORT") == "" {
+		addr = "127.0.0.1:" + port
+	}
+	s := &http.Server{Addr: addr, Handler: NewGroupService(), ReadHeaderTimeout: 5 * time.Second, MaxHeaderBytes: 8192}
+	log.Print("VI Buddy group relay starting")
+	log.Fatal(s.ListenAndServe())
+}

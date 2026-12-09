@@ -1,0 +1,9 @@
+services:
+  - type: web
+    name: vi-buddy-group-relay
+    runtime: go
+    plan: free
+    region: frankfurt
+    buildCommand: go build -buildvcs=false -o group-relay .
+    startCommand: ./group-relay
+    healthCheckPath: /healthz
