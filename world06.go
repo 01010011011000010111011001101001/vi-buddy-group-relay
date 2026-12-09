@@ -21,6 +21,8 @@ const emptyGrace = 5 * time.Minute
 const carLifetime = 12 * time.Second
 
 type worldSession struct {
+	traffic     *traffic13
+	trafficRoom *groupRoom
 	preview     *previewWorld
 	seats09     map[uint64]seatObservation09
 	registry    *registry08
@@ -38,6 +40,7 @@ type worldVehicle struct {
 	expires time.Time
 }
 type DedicatedService struct {
+	trafficLab   bool
 	sessions     *GroupService
 	extended     bool
 	registryMode bool
@@ -91,6 +94,9 @@ func (s *DedicatedService) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	if s.repairMode {
 		health, path, version = repairHealth, repairPath, "v7-repair"
+	}
+	if s.trafficLab {
+		health, path, version = trafficHealth, trafficPath, "v9-traffic-lab"
 	}
 	if r.URL.Path == health && r.Method == "GET" {
 		w.Header().Set("Cache-Control", "no-store")
@@ -166,6 +172,10 @@ func (s *DedicatedService) admit(hello string, now time.Time) (Code, *groupRoom,
 	if s.seatMode09 && w.seats09 == nil {
 		w.seats09 = make(map[uint64]seatObservation09)
 	}
+	if s.trafficLab && w.traffic == nil {
+		w.traffic = newTraffic13()
+		w.trafficRoom = r
+	}
 	w.serial++
 	m := &groupMember{id: uint64(w.serial)}
 	if w.registry != nil {
@@ -214,6 +224,12 @@ func (s *DedicatedService) ingest(w *worldSession, m *groupMember, b []byte, now
 	s.sessions.mu.Lock()
 	defer s.sessions.mu.Unlock()
 	clip := binary.BigEndian.Uint32(b[48:])
+	if clip == TrafficControl || clip == TrafficWalker || (s.trafficLab && (clip == TrafficCar || clip == TrafficDriver)) {
+		if w.traffic != nil {
+			w.traffic.receive(w.trafficRoom, m, b, now)
+		}
+		return
+	}
 	if clip == SeatMarker09 {
 		if s.seatMode09 {
 			w.receiveSeat09(m, b, now)
@@ -321,7 +337,8 @@ func (s *DedicatedService) handle(ws *websocket.Conn) {
 	done := make(chan struct{})
 	defer close(done)
 	go s.flush(ws, r, w, m, done)
-	var lastPose, lastAsset, lastDriver, lastSeat time.Time
+	var lastPose, lastAsset, lastDriver, lastSeat, lastTraffic, lastTrafficControl time.Time
+	credit := 32.
 	for {
 		_ = ws.SetReadDeadline(time.Now().Add(35 * time.Second))
 		var b []byte
@@ -346,6 +363,20 @@ func (s *DedicatedService) handle(ws *websocket.Conn) {
 		if s.seatMode09 && clip == SeatMarker09 {
 			gate, limit = &lastSeat, 20*time.Millisecond
 		}
+		if s.trafficLab && clip == TrafficControl {
+			gate, limit = &lastTrafficControl, 20*time.Millisecond
+		}
+		if s.trafficLab && (clip == TrafficCar || clip == TrafficDriver || clip == TrafficWalker) {
+			if !lastTraffic.IsZero() {
+				credit = min(32., credit+now.Sub(lastTraffic).Seconds()*225)
+			}
+			lastTraffic = now
+			if credit >= 1 {
+				credit--
+				s.ingest(w, m, b, now)
+			}
+			continue
+		}
 		if !gate.IsZero() && now.Sub(*gate) < limit {
 			continue
 		}
@@ -358,7 +389,7 @@ func (s *DedicatedService) flush(ws *websocket.Conn, r *groupRoom, w *worldSessi
 	tick := time.NewTicker(groupFlush)
 	defer tick.Stop()
 	seen := map[uint64]uint64{}
-	var lastWorld time.Time
+	var lastWorld, lastTrafficEmit time.Time
 	var pulse, carPulse uint32
 	var scope Receiver
 	var buf [maxWorldFrame + 2*ambientMax07*payloadSize + (GroupMax+1)*payloadSize]byte
@@ -427,6 +458,10 @@ func (s *DedicatedService) flush(ws *websocket.Conn, r *groupRoom, w *worldSessi
 			carFrom := len(frame)
 			frame = w.registry.appendCars(frame, self, &scope, now, carPulse)
 			frame = w.sendSeats09(frame, carFrom, self, now, carPulse)
+		}
+		if w.traffic != nil && now.Sub(lastTrafficEmit) >= 80*time.Millisecond {
+			lastTrafficEmit = now
+			frame = w.traffic.frames(r, frame, self, now, carPulse)
 		}
 		s.sessions.mu.Unlock()
 		if len(frame) > 0 {

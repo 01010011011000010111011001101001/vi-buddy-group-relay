@@ -9,26 +9,15 @@ import (
 
 func main() {
 	port := os.Getenv("PORT")
-	if port == "" {
-		port = "8080"
-	}
 	addr := ":" + port
-	if os.Getenv("PORT") == "" {
-		addr = "127.0.0.1:" + port
+	if port == "" {
+		addr = "127.0.0.1:8080"
 	}
-	mux := http.NewServeMux()
-	mux.Handle("/", NewGroupService())
-	mux.Handle("/v2/", NewDedicatedService())
-	mux.Handle("/v3/", NewExtendedService())
-	mux.Handle("/v4/", NewRegistryService())
-	mux.Handle("/v5/", NewSeatTestService09())
-	preview := NewWorldPreviewService()
-	mux.Handle(previewPath, preview)
-	mux.Handle(previewHealth, preview)
-	repair := NewEntityRepairService()
-	mux.Handle(repairPath, repair)
-	mux.Handle(repairHealth, repair)
-	s := &http.Server{Addr: addr, Handler: mux, ReadHeaderTimeout: 5 * time.Second, MaxHeaderBytes: 8192}
-	log.Print("VI Buddy group relay starting")
-	log.Fatal(s.ListenAndServe())
+	m := http.NewServeMux()
+	traffic := NewTrafficService()
+	m.Handle(trafficPath, traffic)
+	m.Handle(trafficHealth, traffic)
+	server := &http.Server{Addr: addr, Handler: m, ReadHeaderTimeout: 5 * time.Second, MaxHeaderBytes: 8192}
+	log.Print("SixM isolated traffic relay starting")
+	log.Fatal(server.ListenAndServe())
 }
