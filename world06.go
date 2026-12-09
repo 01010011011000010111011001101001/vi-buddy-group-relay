@@ -21,6 +21,7 @@ const emptyGrace = 5 * time.Minute
 const carLifetime = 12 * time.Second
 
 type worldSession struct {
+	seats09     map[uint64]seatObservation09
 	registry    *registry08
 	started     time.Time
 	empty       time.Time
@@ -39,6 +40,7 @@ type DedicatedService struct {
 	sessions     *GroupService
 	extended     bool
 	registryMode bool
+	seatMode09   bool
 	worlds       map[*groupRoom]*worldSession // protected by sessions.mu
 }
 
@@ -51,6 +53,11 @@ func NewRegistryService() *DedicatedService {
 	s.registryMode = true
 	return s
 }
+func NewSeatTestService09() *DedicatedService {
+	s := NewRegistryService()
+	s.seatMode09 = true
+	return s
+}
 func (s *DedicatedService) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	health, path, version := dedicatedHealth, dedicatedPath, "v2"
 	if s.extended {
@@ -58,6 +65,9 @@ func (s *DedicatedService) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	if s.registryMode {
 		health, path, version = registryHealth, registryPath, "v4"
+	}
+	if s.seatMode09 {
+		health, path, version = seatHealth09, seatPath09, "v5"
 	}
 	if r.URL.Path == health && r.Method == "GET" {
 		w.Header().Set("Cache-Control", "no-store")
@@ -127,6 +137,9 @@ func (s *DedicatedService) admit(hello string, now time.Time) (Code, *groupRoom,
 	if s.registryMode && w.registry == nil {
 		w.registry = newRegistry08(now)
 	}
+	if s.seatMode09 && w.seats09 == nil {
+		w.seats09 = make(map[uint64]seatObservation09)
+	}
 	w.serial++
 	m := &groupMember{id: uint64(w.serial)}
 	if w.registry != nil {
@@ -144,6 +157,7 @@ func (s *DedicatedService) remove(r *groupRoom, w *worldSession, m *groupMember,
 	s.sessions.mu.Lock()
 	defer s.sessions.mu.Unlock()
 	delete(r.members, m.id)
+	delete(w.seats09, m.id)
 	if w.registry != nil {
 		w.registry.leave(m)
 	}
@@ -174,6 +188,12 @@ func (s *DedicatedService) ingest(w *worldSession, m *groupMember, b []byte, now
 	s.sessions.mu.Lock()
 	defer s.sessions.mu.Unlock()
 	clip := binary.BigEndian.Uint32(b[48:])
+	if clip == SeatMarker09 {
+		if s.seatMode09 {
+			w.receiveSeat09(m, b, now)
+		}
+		return
+	}
 	if w.registry != nil && clip == 249 {
 		w.registry.road(m, b, now)
 		return
@@ -259,7 +279,7 @@ func (s *DedicatedService) handle(ws *websocket.Conn) {
 	done := make(chan struct{})
 	defer close(done)
 	go s.flush(ws, r, w, m, done)
-	var lastPose, lastAsset, lastDriver time.Time
+	var lastPose, lastAsset, lastDriver, lastSeat time.Time
 	for {
 		_ = ws.SetReadDeadline(time.Now().Add(35 * time.Second))
 		var b []byte
@@ -281,6 +301,9 @@ func (s *DedicatedService) handle(ws *websocket.Conn) {
 		if s.extended && clip == ambientDriver07 {
 			gate, limit = &lastDriver, 20*time.Millisecond
 		}
+		if s.seatMode09 && clip == SeatMarker09 {
+			gate, limit = &lastSeat, 20*time.Millisecond
+		}
 		if !gate.IsZero() && now.Sub(*gate) < limit {
 			continue
 		}
@@ -296,7 +319,7 @@ func (s *DedicatedService) flush(ws *websocket.Conn, r *groupRoom, w *worldSessi
 	var lastWorld time.Time
 	var pulse uint32
 	var scope Receiver
-	var buf [maxWorldFrame + 2*ambientMax07*payloadSize]byte
+	var buf [maxWorldFrame + 2*ambientMax07*payloadSize + GroupMax*payloadSize]byte
 	for {
 		var now time.Time
 		select {
@@ -334,7 +357,11 @@ func (s *DedicatedService) flush(ws *websocket.Conn, r *groupRoom, w *worldSessi
 				frame = w.appendAmbient(frame, self, now, pulse)
 			}
 			if w.registry != nil {
+				carFrom := len(frame)
 				frame = w.registry.appendCars(frame, self, &scope, now, pulse)
+				if s.seatMode09 {
+					frame = w.sendSeats09(frame, carFrom, self, now, pulse)
+				}
 			}
 			for id, car := range w.cars {
 				if !now.Before(car.expires) {
