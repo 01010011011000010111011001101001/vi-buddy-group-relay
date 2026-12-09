@@ -16,7 +16,10 @@ func main() {
 	if os.Getenv("PORT") == "" {
 		addr = "127.0.0.1:" + port
 	}
-	s := &http.Server{Addr: addr, Handler: NewGroupService(), ReadHeaderTimeout: 5 * time.Second, MaxHeaderBytes: 8192}
+	mux := http.NewServeMux()
+	mux.Handle("/", NewGroupService())
+	mux.Handle("/v2/", NewDedicatedService())
+	s := &http.Server{Addr: addr, Handler: mux, ReadHeaderTimeout: 5 * time.Second, MaxHeaderBytes: 8192}
 	log.Print("VI Buddy group relay starting")
 	log.Fatal(s.ListenAndServe())
 }

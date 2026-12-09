@@ -1,0 +1,287 @@
+package main
+
+import (
+	"encoding/binary"
+	"errors"
+	"math"
+	"net/http"
+	"strings"
+	"time"
+
+	"golang.org/x/net/websocket"
+)
+
+// One session for gameplay and world state. The legacy service is unchanged.
+const dedicatedPath = "/v2/world"
+const dedicatedHealth = "/v2/healthz"
+const worldServerID = ^uint64(0) - 1
+const fixtureModel uint64 = 0x1daa0fb76a94fc2c
+const maxWorldFrame = (GroupMax*2 + 2) * payloadSize
+const emptyGrace = 5 * time.Minute
+const carLifetime = 12 * time.Second
+
+type worldSession struct {
+	started    time.Time
+	empty      time.Time
+	cars       map[uint64]worldVehicle
+	fixture    groupPose
+	hasFixture bool
+	serial     uint32
+}
+type worldVehicle struct {
+	data    groupPose
+	expires time.Time
+}
+type DedicatedService struct {
+	sessions *GroupService
+	worlds   map[*groupRoom]*worldSession // protected by sessions.mu
+}
+
+func NewDedicatedService() *DedicatedService {
+	return &DedicatedService{sessions: NewGroupService(), worlds: make(map[*groupRoom]*worldSession)}
+}
+func (s *DedicatedService) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if r.URL.Path == dedicatedHealth && r.Method == "GET" {
+		w.Header().Set("Cache-Control", "no-store")
+		_, _ = w.Write([]byte("VI Buddy dedicated world v2\n"))
+		return
+	}
+	if r.URL.Path != dedicatedPath || r.Method != "GET" {
+		http.NotFound(w, r)
+		return
+	}
+	if r.Header.Get("Origin") != groupOrigin || r.Header.Get("Sec-WebSocket-Protocol") != groupProtocol {
+		http.Error(w, "Expected group launcher", http.StatusForbidden)
+		return
+	}
+	select {
+	case s.sessions.connections <- struct{}{}:
+		defer func() { <-s.sessions.connections }()
+	default:
+		http.Error(w, "Relay is busy", http.StatusServiceUnavailable)
+		return
+	}
+	websocket.Server{Handshake: func(c *websocket.Config, r *http.Request) error { c.Protocol = []string{groupProtocol}; return nil }, Handler: s.handle}.ServeHTTP(w, r)
+}
+func (s *DedicatedService) admit(hello string, now time.Time) (Code, *groupRoom, *worldSession, *groupMember, error) {
+	g := s.sessions
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	// Prune empty rooms only after a short reconnect window; populated rooms
+	// keep running when their creator disconnects, just like any other member.
+	for code, r := range g.rooms {
+		w := s.worlds[r]
+		if now.After(r.ends) || (!w.empty.IsZero() && !now.Before(w.empty.Add(emptyGrace))) {
+			delete(g.rooms, code)
+			delete(s.worlds, r)
+		}
+	}
+	var code Code
+	var err error
+	create := hello == "host"
+	if create {
+		code, err = NewCode()
+	} else if strings.HasPrefix(hello, "join G-") {
+		code, err = Parse(hello[7:])
+	} else {
+		err = errors.New("Invalid dedicated room request.")
+	}
+	if err != nil {
+		return code, nil, nil, nil, err
+	}
+	r := g.rooms[code]
+	if create {
+		if len(g.rooms) >= 32 || r != nil {
+			return code, nil, nil, nil, errors.New("Server is busy. Please try again shortly.")
+		}
+		r = &groupRoom{members: make(map[uint64]*groupMember), ends: now.Add(3 * time.Hour)}
+		g.rooms[code] = r
+		s.worlds[r] = &worldSession{started: now, cars: make(map[uint64]worldVehicle)}
+	}
+	if r == nil {
+		return code, nil, nil, nil, errors.New("That dedicated room has expired.")
+	}
+	if len(r.members) >= GroupMax {
+		return code, nil, nil, nil, errors.New("Room is full (12 players).")
+	}
+	// Per-room monotonic IDs are never recycled, even after reconnecting.
+	w := s.worlds[r]
+	w.serial++
+	m := &groupMember{id: uint64(w.serial)}
+	r.members[m.id] = m
+	w.empty = time.Time{}
+	return code, r, w, m, nil
+}
+func (s *DedicatedService) remove(r *groupRoom, w *worldSession, m *groupMember, now time.Time) {
+	s.sessions.mu.Lock()
+	defer s.sessions.mu.Unlock()
+	delete(r.members, m.id)
+	if len(r.members) == 0 {
+		w.empty = now
+	}
+}
+func worldPacket(clip uint32, model, id uint64, seq uint32) groupPose {
+	var p groupPose
+	copy(p[:], "VIB6")
+	binary.BigEndian.PutUint64(p[4:], id)
+	binary.BigEndian.PutUint32(p[12:], seq)
+	binary.BigEndian.PutUint64(p[32:], model)
+	binary.BigEndian.PutUint32(p[40:], 6)
+	binary.BigEndian.PutUint32(p[48:], clip)
+	return p
+}
+func (w *worldSession) clock(now time.Time) groupPose {
+	elapsed := max(int64(now.Sub(w.started)/time.Second), 0)
+	second := (12*3600 + elapsed*30) % 86400 // GTA rate: one game minute per two real seconds.
+	weather := []uint64{2, 3, 4}[elapsed/240%3]
+	return worldPacket(248, 0x5756303500000000|(weather<<17)|uint64(second), worldServerID, uint32(elapsed))
+}
+func xyz(b []byte, i int) float64 {
+	return float64(math.Float32frombits(binary.BigEndian.Uint32(b[i:])))
+}
+func (s *DedicatedService) ingest(w *worldSession, m *groupMember, b []byte, now time.Time) {
+	s.sessions.mu.Lock()
+	defer s.sessions.mu.Unlock()
+	clip := binary.BigEndian.Uint32(b[48:])
+	if clip >= 247 && clip <= 250 {
+		// Clients can never supply a clock, weather or NPC frame. The only
+		// permitted world-data observation is the sender's occupied car.
+		if clip != 249 || m.rev == 0 || now.Sub(m.lastInput) > time.Second ||
+			binary.BigEndian.Uint32(b[40:]) != 6 || binary.BigEndian.Uint32(b[52:]) != 0 ||
+			binary.BigEndian.Uint64(b[32:]) == 0 {
+			return
+		}
+		dx, dy, dz := xyz(b, 16)-xyz(m.latest[:], 16), xyz(b, 20)-xyz(m.latest[:], 20), xyz(b, 24)-xyz(m.latest[:], 24)
+		if dx*dx+dy*dy+dz*dz > 144 {
+			return
+		}
+		old, had := w.cars[m.id]
+		if !had && len(w.cars) >= GroupMax {
+			return
+		}
+		copy(old.data[:], b)
+		binary.BigEndian.PutUint64(old.data[4:], m.id)
+		old.expires = now.Add(carLifetime)
+		w.cars[m.id] = old
+		return
+	}
+	m.lastInput = now
+	m.rev++
+	copy(m.latest[:], b)
+	binary.BigEndian.PutUint64(m.latest[4:], m.id)
+	binary.BigEndian.PutUint32(m.latest[12:], uint32(m.rev))
+	// Place a single explicit, server-owned test NPC at the first usable idle
+	// player position. It is not the client's ambient population.
+	if !w.hasFixture && binary.BigEndian.Uint32(b[40:]) == 0 && clip == 0 &&
+		(xyz(b, 16) != 0 || xyz(b, 20) != 0 || xyz(b, 24) != 0) {
+		w.fixture = worldPacket(250, fixtureModel, worldServerID, 0)
+		copy(w.fixture[16:32], b[16:32])
+		rad := xyz(b, 28) * math.Pi / 180
+		binary.BigEndian.PutUint32(w.fixture[16:], math.Float32bits(float32(xyz(b, 16)+2.8*math.Cos(rad)-2*math.Sin(rad))))
+		binary.BigEndian.PutUint32(w.fixture[20:], math.Float32bits(float32(xyz(b, 20)+2.8*math.Sin(rad)+2*math.Cos(rad))))
+		w.hasFixture = groupValidPose(w.fixture[:])
+	}
+}
+func (s *DedicatedService) handle(ws *websocket.Conn) {
+	defer ws.Close()
+	ws.MaxPayloadBytes = 128
+	_ = ws.SetDeadline(time.Now().Add(8 * time.Second))
+	var hello string
+	if websocket.Message.Receive(ws, &hello) != nil {
+		return
+	}
+	code, r, w, m, e := s.admit(hello, time.Now())
+	if e != nil {
+		_ = websocket.Message.Send(ws, "ERR "+e.Error())
+		return
+	}
+	defer func() { s.remove(r, w, m, time.Now()) }()
+	if websocket.Message.Send(ws, "OK G-"+code.String()) != nil {
+		return
+	}
+	done := make(chan struct{})
+	defer close(done)
+	go s.flush(ws, r, w, m, done)
+	var last time.Time
+	for {
+		_ = ws.SetReadDeadline(time.Now().Add(35 * time.Second))
+		var b []byte
+		if websocket.Message.Receive(ws, &b) != nil {
+			return
+		}
+		if len(b) == 1 && b[0] == 0 {
+			continue
+		}
+		if !groupValidPose(b) {
+			return
+		}
+		now := time.Now()
+		if !last.IsZero() && now.Sub(last) < 5*time.Millisecond {
+			continue
+		}
+		last = now
+		s.ingest(w, m, b, now)
+	}
+}
+func (s *DedicatedService) flush(ws *websocket.Conn, r *groupRoom, w *worldSession, self *groupMember, done <-chan struct{}) {
+	defer ws.Close()
+	tick := time.NewTicker(groupFlush)
+	defer tick.Stop()
+	seen := map[uint64]uint64{}
+	var lastWorld time.Time
+	var pulse uint32
+	var buf [maxWorldFrame]byte
+	for {
+		var now time.Time
+		select {
+		case <-done:
+			return
+		case now = <-tick.C:
+		}
+		if now.After(r.ends) {
+			return
+		}
+		s.sessions.mu.Lock()
+		frame := buf[:0]
+		for id, m := range r.members {
+			if id != self.id && m.rev > seen[id] {
+				frame = append(frame, m.latest[:]...)
+				seen[id] = m.rev
+			}
+		}
+		for id := range seen {
+			if r.members[id] == nil {
+				delete(seen, id)
+			}
+		}
+		if now.Sub(lastWorld) >= 160*time.Millisecond {
+			lastWorld = now
+			pulse++
+			cp := w.clock(now)
+			frame = append(frame, cp[:]...)
+			if w.hasFixture {
+				p := w.fixture
+				binary.BigEndian.PutUint32(p[12:], pulse)
+				frame = append(frame, p[:]...)
+			}
+			for id, car := range w.cars {
+				if !now.Before(car.expires) {
+					delete(w.cars, id)
+					continue
+				}
+				if id != self.id {
+					p := car.data
+					binary.BigEndian.PutUint32(p[12:], pulse)
+					frame = append(frame, p[:]...)
+				}
+			}
+		}
+		s.sessions.mu.Unlock()
+		if len(frame) > 0 {
+			_ = ws.SetWriteDeadline(time.Now().Add(3 * time.Second))
+			if websocket.Message.Send(ws, frame) != nil {
+				return
+			}
+		}
+	}
+}
