@@ -10,6 +10,9 @@ const previewPath = "/v6/world"
 const previewHealth = "/v6/world-healthz"
 const previewCarID = uint64(3) << 61 // distinct from registry vehicles and room actors
 
+const repairPath = "/v7/world"
+const repairHealth = "/v7/world-healthz"
+
 type previewWorld struct {
 	sim             *World
 	npc, car, model uint64

@@ -43,6 +43,7 @@ type DedicatedService struct {
 	registryMode bool
 	seatMode09   bool
 	previewMode  bool
+	repairMode   bool
 	worlds       map[*groupRoom]*worldSession // protected by sessions.mu
 }
 
@@ -65,6 +66,15 @@ func NewWorldPreviewService() *DedicatedService {
 	s.previewMode = true
 	return s
 }
+
+// NewEntityRepairService preserves the preview's scripted NPC, but disables
+// its second synthetic vehicle: only the scoped registry car is sent.
+func NewEntityRepairService() *DedicatedService {
+	s := NewWorldPreviewService()
+	s.repairMode = true
+	return s
+}
+
 func (s *DedicatedService) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	health, path, version := dedicatedHealth, dedicatedPath, "v2"
 	if s.extended {
@@ -78,6 +88,9 @@ func (s *DedicatedService) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	if s.previewMode {
 		health, path, version = previewHealth, previewPath, "v6-preview"
+	}
+	if s.repairMode {
+		health, path, version = repairHealth, repairPath, "v7-repair"
 	}
 	if r.URL.Path == health && r.Method == "GET" {
 		w.Header().Set("Cache-Control", "no-store")
@@ -212,7 +225,14 @@ func (s *DedicatedService) ingest(w *worldSession, m *groupMember, b []byte, now
 		if w.preview != nil {
 			car := w.registry.latest[m.id]
 			if car.last.Equal(now) {
-				w.preview.carAt(car)
+				if !s.repairMode {
+					w.preview.carAt(car)
+				} else if link := w.seats09[m.id]; link.car != 0 &&
+					link.car != registryID|uint64(car.id) {
+					// A car switch invalidates the previous binding immediately;
+					// wait for the matching new driver's observation.
+					w.seats09[m.id] = seatObservation09{at: now}
+				}
 			}
 		}
 		return
@@ -339,7 +359,7 @@ func (s *DedicatedService) flush(ws *websocket.Conn, r *groupRoom, w *worldSessi
 	defer tick.Stop()
 	seen := map[uint64]uint64{}
 	var lastWorld time.Time
-	var pulse uint32
+	var pulse, carPulse uint32
 	var scope Receiver
 	var buf [maxWorldFrame + 2*ambientMax07*payloadSize + (GroupMax+1)*payloadSize]byte
 	for {
@@ -380,7 +400,7 @@ func (s *DedicatedService) flush(ws *websocket.Conn, r *groupRoom, w *worldSessi
 			if s.extended {
 				frame = w.appendAmbient(frame, self, now, pulse)
 			}
-			if w.registry != nil {
+			if w.registry != nil && !s.repairMode {
 				carFrom := len(frame)
 				frame = w.registry.appendCars(frame, self, &scope, now, pulse)
 				if s.seatMode09 {
@@ -398,6 +418,15 @@ func (s *DedicatedService) flush(ws *websocket.Conn, r *groupRoom, w *worldSessi
 					frame = append(frame, p[:]...)
 				}
 			}
+		}
+		if s.repairMode && w.registry != nil {
+			// A 40ms latest-state window for registry cars and their matching
+			// links, independent of clock and scripted-NPC traffic. Keep the
+			// car and seat in the same scoped batch, in that order.
+			carPulse++
+			carFrom := len(frame)
+			frame = w.registry.appendCars(frame, self, &scope, now, carPulse)
+			frame = w.sendSeats09(frame, carFrom, self, now, carPulse)
 		}
 		s.sessions.mu.Unlock()
 		if len(frame) > 0 {
