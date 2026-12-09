@@ -21,12 +21,14 @@ const emptyGrace = 5 * time.Minute
 const carLifetime = 12 * time.Second
 
 type worldSession struct {
-	started    time.Time
-	empty      time.Time
-	cars       map[uint64]worldVehicle
-	fixture    groupPose
-	hasFixture bool
-	serial     uint32
+	started     time.Time
+	empty       time.Time
+	cars        map[uint64]worldVehicle
+	fixture     groupPose
+	hasFixture  bool
+	serial      uint32
+	ambient     map[uint64]ambientTrack07
+	nextAmbient uint32
 }
 type worldVehicle struct {
 	data    groupPose
@@ -34,19 +36,25 @@ type worldVehicle struct {
 }
 type DedicatedService struct {
 	sessions *GroupService
+	extended bool
 	worlds   map[*groupRoom]*worldSession // protected by sessions.mu
 }
 
 func NewDedicatedService() *DedicatedService {
 	return &DedicatedService{sessions: NewGroupService(), worlds: make(map[*groupRoom]*worldSession)}
 }
+func NewExtendedService() *DedicatedService { s := NewDedicatedService(); s.extended = true; return s }
 func (s *DedicatedService) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	if r.URL.Path == dedicatedHealth && r.Method == "GET" {
+	health, path, version := dedicatedHealth, dedicatedPath, "v2"
+	if s.extended {
+		health, path, version = "/v3/healthz", "/v3/world", "v3"
+	}
+	if r.URL.Path == health && r.Method == "GET" {
 		w.Header().Set("Cache-Control", "no-store")
-		_, _ = w.Write([]byte("VI Buddy dedicated world v2\n"))
+		_, _ = w.Write([]byte("VI Buddy dedicated world " + version + "\n"))
 		return
 	}
-	if r.URL.Path != dedicatedPath || r.Method != "GET" {
+	if r.URL.Path != path || r.Method != "GET" {
 		http.NotFound(w, r)
 		return
 	}
@@ -96,7 +104,7 @@ func (s *DedicatedService) admit(hello string, now time.Time) (Code, *groupRoom,
 		}
 		r = &groupRoom{members: make(map[uint64]*groupMember), ends: now.Add(3 * time.Hour)}
 		g.rooms[code] = r
-		s.worlds[r] = &worldSession{started: now, cars: make(map[uint64]worldVehicle)}
+		s.worlds[r] = &worldSession{started: now, cars: make(map[uint64]worldVehicle), ambient: make(map[uint64]ambientTrack07)}
 	}
 	if r == nil {
 		return code, nil, nil, nil, errors.New("That dedicated room has expired.")
@@ -143,6 +151,17 @@ func (s *DedicatedService) ingest(w *worldSession, m *groupMember, b []byte, now
 	s.sessions.mu.Lock()
 	defer s.sessions.mu.Unlock()
 	clip := binary.BigEndian.Uint32(b[48:])
+	if s.extended && clip == ambientCar07 {
+		w.observeAmbient(m, b, now)
+		return
+	}
+	if s.extended && clip == ambientDriver07 {
+		w.observeDriver(m, b, now)
+		return
+	}
+	if clip == ambientCar07 || clip == ambientDriver07 {
+		return
+	}
 	if clip >= 247 && clip <= 250 {
 		// Clients can never supply a clock, weather or NPC frame. The only
 		// permitted world-data observation is the sender's occupied car.
@@ -160,6 +179,14 @@ func (s *DedicatedService) ingest(w *worldSession, m *groupMember, b []byte, now
 			return
 		}
 		copy(old.data[:], b)
+		if s.extended {
+			bits := binary.BigEndian.Uint32(b[44:])
+			// 0.7 accepts only the typed door visual window, not arbitrary ticks.
+			if bits&0x80010000 != 0x80010000 {
+				bits = 0
+			}
+			binary.BigEndian.PutUint32(old.data[44:], bits&0x80010003)
+		}
 		binary.BigEndian.PutUint64(old.data[4:], m.id)
 		old.expires = now.Add(carLifetime)
 		w.cars[m.id] = old
@@ -202,7 +229,7 @@ func (s *DedicatedService) handle(ws *websocket.Conn) {
 	done := make(chan struct{})
 	defer close(done)
 	go s.flush(ws, r, w, m, done)
-	var last time.Time
+	var lastPose, lastAsset, lastDriver time.Time
 	for {
 		_ = ws.SetReadDeadline(time.Now().Add(35 * time.Second))
 		var b []byte
@@ -216,10 +243,18 @@ func (s *DedicatedService) handle(ws *websocket.Conn) {
 			return
 		}
 		now := time.Now()
-		if !last.IsZero() && now.Sub(last) < 5*time.Millisecond {
+		clip := binary.BigEndian.Uint32(b[48:])
+		gate, limit := &lastPose, 5*time.Millisecond
+		if s.extended && (clip == 249 || clip == ambientCar07) {
+			gate, limit = &lastAsset, 2*time.Millisecond
+		}
+		if s.extended && clip == ambientDriver07 {
+			gate, limit = &lastDriver, 20*time.Millisecond
+		}
+		if !gate.IsZero() && now.Sub(*gate) < limit {
 			continue
 		}
-		last = now
+		*gate = now
 		s.ingest(w, m, b, now)
 	}
 }
@@ -230,7 +265,7 @@ func (s *DedicatedService) flush(ws *websocket.Conn, r *groupRoom, w *worldSessi
 	seen := map[uint64]uint64{}
 	var lastWorld time.Time
 	var pulse uint32
-	var buf [maxWorldFrame]byte
+	var buf [maxWorldFrame + 2*ambientMax07*payloadSize]byte
 	for {
 		var now time.Time
 		select {
@@ -263,6 +298,9 @@ func (s *DedicatedService) flush(ws *websocket.Conn, r *groupRoom, w *worldSessi
 				p := w.fixture
 				binary.BigEndian.PutUint32(p[12:], pulse)
 				frame = append(frame, p[:]...)
+			}
+			if s.extended {
+				frame = w.appendAmbient(frame, self, now, pulse)
 			}
 			for id, car := range w.cars {
 				if !now.Before(car.expires) {
