@@ -52,6 +52,7 @@ type DedicatedService struct {
 	sharedCabin  bool
 	driveLab     bool
 	seatDriveLab bool
+	emptyWorld   bool
 	trafficLab   bool
 	worlds       map[*groupRoom]*worldSession // protected by sessions.mu
 }
@@ -112,6 +113,9 @@ func (s *DedicatedService) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	if s.trafficLab {
 		health, path, version = trafficHealth, trafficPath, "v9-traffic-lab"
+	}
+	if s.emptyWorld {
+		health, path, version = emptyWorldHealth, emptyWorldPath, "v12-empty-world-lab"
 	}
 	if r.URL.Path == health && r.Method == "GET" {
 		w.Header().Set("Cache-Control", "no-store")
@@ -247,6 +251,9 @@ func (s *DedicatedService) ingest(w *worldSession, m *groupMember, b []byte, now
 	s.sessions.mu.Lock()
 	defer s.sessions.mu.Unlock()
 	clip := binary.BigEndian.Uint32(b[48:])
+	if clip == EmptyWorldPolicy {
+		return // Policy frames are never supplied by a room member.
+	}
 	if clip == TrafficControl || clip == TrafficWalker || (s.trafficLab && (clip == TrafficCar || clip == TrafficDriver)) {
 		if w.traffic != nil {
 			w.traffic.receive(w.trafficRoom, m, b, now)
@@ -338,7 +345,7 @@ func (s *DedicatedService) ingest(w *worldSession, m *groupMember, b []byte, now
 	binary.BigEndian.PutUint32(m.latest[12:], uint32(m.rev))
 	// Place a single explicit, server-owned test NPC at the first usable idle
 	// player position. It is not the client's ambient population.
-	if !w.hasFixture && binary.BigEndian.Uint32(b[40:]) == 0 && clip == 0 &&
+	if !s.emptyWorld && !w.hasFixture && binary.BigEndian.Uint32(b[40:]) == 0 && clip == 0 &&
 		(xyz(b, 16) != 0 || xyz(b, 20) != 0 || xyz(b, 24) != 0) {
 		w.fixture = worldPacket(250, fixtureModel, worldServerID, 0)
 		copy(w.fixture[16:32], b[16:32])
@@ -388,6 +395,9 @@ func (s *DedicatedService) handle(ws *websocket.Conn) {
 		}
 		now := time.Now()
 		clip := binary.BigEndian.Uint32(b[48:])
+		if clip == EmptyWorldPolicy {
+			continue
+		}
 		gate, limit := &lastPose, 5*time.Millisecond
 		if (s.extended || s.registryMode) && (clip == 249 || clip == ambientCar07) {
 			gate, limit = &lastAsset, 2*time.Millisecond
@@ -466,6 +476,10 @@ func (s *DedicatedService) flush(ws *websocket.Conn, r *groupRoom, w *worldSessi
 		if now.Sub(lastWorld) >= 160*time.Millisecond {
 			lastWorld = now
 			pulse++
+			if s.emptyWorld {
+				policy := worldPacket(EmptyWorldPolicy, emptyWorldEnabled, emptyWorldActorID, max(pulse, 1))
+				frame = append(frame, policy[:]...)
+			}
 			cp := w.clock(now)
 			frame = append(frame, cp[:]...)
 			if w.preview != nil {

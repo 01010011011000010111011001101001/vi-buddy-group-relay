@@ -168,6 +168,9 @@ func (s *GroupService) handle(w *websocket.Conn) {
 		if !groupValidPose(b) {
 			return
 		}
+		if binary.BigEndian.Uint32(b[48:]) == EmptyWorldPolicy {
+			continue
+		}
 		now := time.Now()
 		if !m.lastInput.IsZero() && now.Sub(m.lastInput) < 12*time.Millisecond {
 			continue

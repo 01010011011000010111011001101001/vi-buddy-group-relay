@@ -23,6 +23,9 @@ func main() {
 	seats := NewSeatDriveLabService()
 	m.Handle(seatDrivePath, seats)
 	m.Handle(seatDriveHealth, seats)
+	empty := NewEmptyWorldService()
+	m.Handle(emptyWorldPath, empty)
+	m.Handle(emptyWorldHealth, empty)
 	server := &http.Server{Addr: addr, Handler: m, ReadHeaderTimeout: 5 * time.Second, MaxHeaderBytes: 8192}
 	log.Print("SixM isolated traffic relay starting")
 	log.Fatal(server.ListenAndServe())
