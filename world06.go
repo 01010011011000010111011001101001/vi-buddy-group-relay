@@ -53,6 +53,7 @@ type DedicatedService struct {
 	driveLab     bool
 	seatDriveLab bool
 	emptyWorld   bool
+	rebuild      bool
 	trafficLab   bool
 	worlds       map[*groupRoom]*worldSession // protected by sessions.mu
 }
@@ -116,6 +117,9 @@ func (s *DedicatedService) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	if s.emptyWorld {
 		health, path, version = emptyWorldHealth, emptyWorldPath, "v12-empty-world-drive-buffer"
+	}
+	if s.rebuild {
+		health, path, version = rebuildHealth, rebuildPath, rebuildVersion
 	}
 	if r.URL.Path == health && r.Method == "GET" {
 		w.Header().Set("Cache-Control", "no-store")
@@ -251,6 +255,9 @@ func (s *DedicatedService) ingest(w *worldSession, m *groupMember, b []byte, now
 	s.sessions.mu.Lock()
 	defer s.sessions.mu.Unlock()
 	clip := binary.BigEndian.Uint32(b[48:])
+	if s.rebuild && !rebuildInput(m.id, b) {
+		return
+	}
 	if clip == EmptyWorldPolicy {
 		return // Policy frames are never supplied by a room member.
 	}
@@ -478,6 +485,10 @@ func (s *DedicatedService) flush(ws *websocket.Conn, r *groupRoom, w *worldSessi
 		frame := buf[:0]
 		for id, m := range r.members {
 			if id != self.id && m.rev > seen[id] {
+				if s.rebuild && (self.rev == 0 || now.Sub(m.lastInput) > time.Second ||
+					distance07(self.latest[:], m.latest[:]) > 120*120) {
+					continue
+				}
 				frame = append(frame, m.latest[:]...)
 				seen[id] = m.rev
 			}

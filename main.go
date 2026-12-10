@@ -26,6 +26,9 @@ func main() {
 	empty := NewEmptyWorldService()
 	m.Handle(emptyWorldPath, empty)
 	m.Handle(emptyWorldHealth, empty)
+	rebuild := NewRebuildService()
+	m.Handle(rebuildPath, rebuild)
+	m.Handle(rebuildHealth, rebuild)
 	server := &http.Server{Addr: addr, Handler: m, ReadHeaderTimeout: 5 * time.Second, MaxHeaderBytes: 8192}
 	log.Print("SixM isolated traffic relay starting")
 	log.Fatal(server.ListenAndServe())
