@@ -30,6 +30,9 @@ type groupMember struct {
 	rev         uint64
 	lastInput   time.Time
 	mapInterest time.Time
+	chatOn      bool
+	chatLast    time.Time
+	chatPending [][]byte
 }
 type groupRoom struct {
 	members map[uint64]*groupMember
