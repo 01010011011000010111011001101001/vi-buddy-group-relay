@@ -41,6 +41,9 @@ type cabin12 struct {
 	moving     bool
 	passenger  bool
 	buffered   bool
+	rebuilding bool
+	doorBits   uint32
+	doorAt     time.Time
 	driveTally driveTally
 	world      *World
 	model, id  uint64
@@ -191,6 +194,18 @@ func (c *cabin12) receive(r *worldSession, m *groupMember, b []byte, now time.Ti
 				_, _ = c.world.BeginExit(a, c.id, -1)
 			}
 		}
+	case 6:
+		// Rebuild only: an opt-in observer hint from the room creator,
+		// constrained to the existing fixture and a nearby player.
+		if !c.rebuilding || c.id == 0 || m.id != 1 || (value != 2 && value != 3) || distance07(m.latest[:], b) > 8*8 {
+			return
+		}
+		for _, entity := range c.world.Snapshot().Entities {
+			if entity.ID == c.id && math.Hypot(math.Hypot(entity.Position.X-xyz(b, 16), entity.Position.Y-xyz(b, 20)), entity.Position.Z-xyz(b, 24)) <= 7 {
+				c.doorBits = uint32(value)
+				c.doorAt = now
+			}
+		}
 	case 4, 5:
 		if value != 0 && c.id != 0 {
 			var lease *SimLease
@@ -237,9 +252,14 @@ func (c *cabin12) frames(w *worldSession, out []byte, m *groupMember, now time.T
 			}
 		}
 		car := worldPacket(249, c.model, sharedCarID, pulse)
+		bits := uint32(0)
 		if c.moving && math.Abs(e.Speed) > .5 {
-			binary.BigEndian.PutUint32(car[44:], 1)
+			bits = 1
 		}
+		if c.rebuilding && !c.doorAt.IsZero() && now.Sub(c.doorAt) < time.Second {
+			bits |= c.doorBits << 1
+		}
+		binary.BigEndian.PutUint32(car[44:], bits)
 		for i, v := range []float64{e.Position.X, e.Position.Y, e.Position.Z, e.Heading} {
 			binary.BigEndian.PutUint32(car[16+i*4:], math.Float32bits(float32(v)))
 		}

@@ -196,7 +196,7 @@ func (s *DedicatedService) admit(hello string, now time.Time) (Code, *groupRoom,
 		w.seats09 = make(map[uint64]seatObservation09)
 	}
 	if s.sharedCabin && w.cabin == nil {
-		w.cabin = &cabin12{world: NewSim(), moving: s.driveLab, passenger: s.seatDriveLab, buffered: s.emptyWorld}
+		w.cabin = &cabin12{world: NewSim(), moving: s.driveLab, passenger: s.seatDriveLab, buffered: s.emptyWorld, rebuilding: s.rebuild}
 		w.sharedLease = map[uint64]SimLease{}
 	}
 	if s.trafficLab && w.traffic == nil {
@@ -388,7 +388,7 @@ func (s *DedicatedService) handle(ws *websocket.Conn) {
 	var lastPose, lastAsset, lastDriver, lastSeat, lastDrive, lastTraffic, lastTrafficControl time.Time
 	trafficCredit := float64(32)
 	driveCredit := 6.0
-	var lastCabinOp [6]time.Time
+	var lastCabinOp [7]time.Time
 	for {
 		_ = ws.SetReadDeadline(time.Now().Add(35 * time.Second))
 		var b []byte

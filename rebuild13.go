@@ -18,7 +18,7 @@ func rebuildInput(member uint64, b []byte) bool {
 	clip := binary.BigEndian.Uint32(b[48:])
 	switch clip {
 	case 0:
-		return binary.BigEndian.Uint32(b[40:]) == 0 && binary.BigEndian.Uint32(b[44:])&^1 == rebuildPeerTag &&
+		return binary.BigEndian.Uint32(b[40:]) == 0 && binary.BigEndian.Uint32(b[44:])&^7 == rebuildPeerTag &&
 			(xyz(b, 16) != 0 || xyz(b, 20) != 0 || xyz(b, 24) != 0)
 	case DriveMotion, sharedInput:
 		// The observer build never owns a car. This is enforced by membership,
