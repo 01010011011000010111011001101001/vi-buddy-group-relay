@@ -113,7 +113,7 @@ func (c *cabin12) receive(r *worldSession, m *groupMember, b []byte, now time.Ti
 	switch binary.BigEndian.Uint32(b[52:]) {
 	case 0:
 	case passengerSeatCode:
-		if !c.passenger || clip != sharedInput || op < 3 || op > 5 {
+		if !c.passenger || clip != sharedInput || op > 5 || (op < 3 && !(c.rebuilding && op == 2)) {
 			return
 		}
 		seat = 0
@@ -180,7 +180,10 @@ func (c *cabin12) receive(r *worldSession, m *groupMember, b []byte, now time.Ti
 		}
 	case 2:
 		if value == sharedCarID && c.id != 0 {
-			if c.passenger {
+			if c.rebuilding {
+				// Seat identity is fixed by rebuildInput before reaching us.
+				_, _ = c.world.BeginEnter(a, c.id, seat, p)
+			} else if c.passenger {
 				_, _ = c.world.BeginEnterAvailable(a, c.id, p)
 			} else {
 				_, _ = c.world.BeginEnter(a, c.id, -1, p)

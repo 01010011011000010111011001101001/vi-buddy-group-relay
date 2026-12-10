@@ -196,7 +196,7 @@ func (s *DedicatedService) admit(hello string, now time.Time) (Code, *groupRoom,
 		w.seats09 = make(map[uint64]seatObservation09)
 	}
 	if s.sharedCabin && w.cabin == nil {
-		w.cabin = &cabin12{world: NewSim(), moving: s.driveLab, passenger: s.seatDriveLab, buffered: s.emptyWorld, rebuilding: s.rebuild}
+		w.cabin = &cabin12{world: NewSim(), moving: s.driveLab, passenger: s.seatDriveLab || s.rebuild, buffered: s.emptyWorld, rebuilding: s.rebuild}
 		w.sharedLease = map[uint64]SimLease{}
 	}
 	if s.trafficLab && w.traffic == nil {

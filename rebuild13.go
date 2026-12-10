@@ -21,10 +21,16 @@ func rebuildInput(member uint64, b []byte) bool {
 	case 0:
 		return binary.BigEndian.Uint32(b[40:]) == 0 && binary.BigEndian.Uint32(b[44:])&^7 == rebuildPeerTag &&
 			(xyz(b, 16) != 0 || xyz(b, 20) != 0 || xyz(b, 24) != 0)
-	case DriveMotion, sharedInput:
-		// The observer build never owns a car. This is enforced by membership,
-		// not a client-supplied "host" flag.
-		return member == 1
+	case DriveMotion:
+		return member == 1 && binary.BigEndian.Uint32(b[52:]) == 0
+	case sharedInput:
+		op, seat := binary.BigEndian.Uint32(b[44:]), binary.BigEndian.Uint32(b[52:])
+		if member == 1 {
+			return seat == 0 && op >= 1 && op <= 6
+		}
+		// A guest can only request, confirm, cancel or leave the front
+		// passenger seat. It cannot drive, spawn, or control any doors.
+		return seat == passengerSeatCode && op >= 2 && op <= 5
 	default:
 		return false
 	}
