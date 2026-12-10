@@ -25,10 +25,11 @@ const groupFlush = 40 * time.Millisecond
 
 type groupPose [payloadSize]byte
 type groupMember struct {
-	id        uint64
-	latest    groupPose
-	rev       uint64
-	lastInput time.Time
+	id          uint64
+	latest      groupPose
+	rev         uint64
+	lastInput   time.Time
+	mapInterest time.Time
 }
 type groupRoom struct {
 	members map[uint64]*groupMember

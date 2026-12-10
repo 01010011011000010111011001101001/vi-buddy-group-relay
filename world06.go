@@ -255,6 +255,14 @@ func (s *DedicatedService) ingest(w *worldSession, m *groupMember, b []byte, now
 	s.sessions.mu.Lock()
 	defer s.sessions.mu.Unlock()
 	clip := binary.BigEndian.Uint32(b[48:])
+	if s.rebuild && clip == RebuildMarker {
+		if binary.BigEndian.Uint32(b[40:]) == 6 &&
+			binary.BigEndian.Uint32(b[44:]) == RebuildMapSubscribe &&
+			binary.BigEndian.Uint64(b[32:]) == 0 && binary.BigEndian.Uint32(b[52:]) == 0 {
+			m.mapInterest = now
+		}
+		return
+	}
 	if s.rebuild && !rebuildInput(m.id, b) {
 		return
 	}
@@ -385,7 +393,7 @@ func (s *DedicatedService) handle(ws *websocket.Conn) {
 	done := make(chan struct{})
 	defer close(done)
 	go s.flush(ws, r, w, m, done)
-	var lastPose, lastAsset, lastDriver, lastSeat, lastDrive, lastTraffic, lastTrafficControl time.Time
+	var lastPose, lastAsset, lastDriver, lastSeat, lastDrive, lastTraffic, lastTrafficControl, lastMapInput time.Time
 	trafficCredit := float64(32)
 	driveCredit := 6.0
 	var lastCabinOp [7]time.Time
@@ -407,6 +415,9 @@ func (s *DedicatedService) handle(ws *websocket.Conn) {
 			continue
 		}
 		gate, limit := &lastPose, 5*time.Millisecond
+		if s.rebuild && clip == RebuildMarker {
+			gate, limit = &lastMapInput, 400*time.Millisecond
+		}
 		if (s.extended || s.registryMode) && (clip == 249 || clip == ambientCar07) {
 			gate, limit = &lastAsset, 2*time.Millisecond
 		}
@@ -467,8 +478,8 @@ func (s *DedicatedService) flush(ws *websocket.Conn, r *groupRoom, w *worldSessi
 	tick := time.NewTicker(groupFlush)
 	defer tick.Stop()
 	seen := map[uint64]uint64{}
-	var lastWorld, lastTrafficEmit time.Time
-	var pulse, carPulse uint32
+	var lastWorld, lastTrafficEmit, lastMarkers time.Time
+	var pulse, carPulse, mapPulse uint32
 	var scope Receiver
 	var buf [maxWorldFrame + 2*ambientMax07*payloadSize + (GroupMax+1)*payloadSize]byte
 	for {
@@ -497,6 +508,11 @@ func (s *DedicatedService) flush(ws *websocket.Conn, r *groupRoom, w *worldSessi
 			if r.members[id] == nil {
 				delete(seen, id)
 			}
+		}
+		if s.rebuild && now.Sub(lastMarkers) >= 320*time.Millisecond {
+			lastMarkers = now
+			mapPulse++
+			frame = rebuildMapFrames(frame, r, self, now, mapPulse)
 		}
 		if now.Sub(lastWorld) >= 160*time.Millisecond {
 			lastWorld = now

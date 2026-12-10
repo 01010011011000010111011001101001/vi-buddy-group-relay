@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/binary"
+	"time"
 )
 
 const rebuildPath = "/v13/world"
@@ -27,4 +28,29 @@ func rebuildInput(member uint64, b []byte) bool {
 	default:
 		return false
 	}
+}
+
+// New frames are opt-in in both directions: a v0.7 peer does not expose
+// world-wide position to v0.8, and never receives this frame itself.
+const RebuildMarker uint32 = 238
+const RebuildMapSubscribe uint32 = 0x534d3801
+const RebuildMapPosition uint32 = 0x534d3802
+
+func rebuildMapFrames(out []byte, r *groupRoom, self *groupMember, now time.Time, seq uint32) []byte {
+	subscribed := func(m *groupMember) bool {
+		return !m.mapInterest.IsZero() && now.Sub(m.mapInterest) < 5*time.Second
+	}
+	if !subscribed(self) {
+		return out
+	}
+	for id, m := range r.members {
+		if id == self.id || !subscribed(m) || m.rev == 0 || now.Sub(m.lastInput) > time.Second {
+			continue
+		}
+		f := worldPacket(RebuildMarker, 0, id, seq)
+		copy(f[16:28], m.latest[16:28])
+		binary.BigEndian.PutUint32(f[44:], RebuildMapPosition)
+		out = append(out, f[:]...)
+	}
+	return out
 }
