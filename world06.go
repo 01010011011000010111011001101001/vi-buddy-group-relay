@@ -406,10 +406,6 @@ func (s *DedicatedService) handle(ws *websocket.Conn) {
 		if len(b) == 1 && b[0] == 0 {
 			continue
 		}
-		if s.rebuild && ((len(b) >= 4 && string(b[:4]) == chatMagic) || chatSubscription(b)) {
-			s.chatIn(r, m, b, time.Now())
-			continue
-		}
 		if !groupValidPose(b) {
 			return
 		}
@@ -572,19 +568,7 @@ func (s *DedicatedService) flush(ws *websocket.Conn, r *groupRoom, w *worldSessi
 			lastTrafficEmit = now
 			frame = w.traffic.frames(r, frame, self, now, carPulse)
 		}
-		var chat []byte
-		if s.rebuild && len(self.chatPending) > 0 {
-			chat = self.chatPending[0]
-			self.chatPending[0] = nil
-			self.chatPending = self.chatPending[1:]
-		}
 		s.sessions.mu.Unlock()
-		if len(chat) > 0 {
-			_ = ws.SetWriteDeadline(time.Now().Add(3 * time.Second))
-			if websocket.Message.Send(ws, chat) != nil {
-				return
-			}
-		}
 		if len(frame) > 0 {
 			_ = ws.SetWriteDeadline(time.Now().Add(3 * time.Second))
 			if websocket.Message.Send(ws, frame) != nil {
