@@ -1,9 +1,12 @@
 FROM golang:1.25.8-alpine AS build
 WORKDIR /src
-ADD relay-source.tar.gz .
-RUN CGO_ENABLED=0 go build -trimpath -buildvcs=false -o /out/sweep ./cmd/sixm-solo-sweep
+ADD relay-source.tar.gz /src/
+RUN cd /src/sweep && CGO_ENABLED=0 go build -trimpath -buildvcs=false -ldflags="-s -w" -o /out/sixm-sweep ./cmd/sixm-solo-sweep
+RUN cd /src/garage && CGO_ENABLED=0 go build -trimpath -buildvcs=false -ldflags="-s -w" -o /out/sixm-test-rooms ./cmd/sixm-london-garage
 FROM alpine:3.23
-COPY --from=build /out/sweep /usr/local/bin/sweep
+COPY --from=build /out/sixm-sweep /usr/local/bin/sixm-sweep
+COPY --from=build /out/sixm-test-rooms /usr/local/bin/sixm-test-rooms
 USER 65532:65532
+ENV PORT=8080
 EXPOSE 8080
-ENTRYPOINT ["/usr/local/bin/sweep"]
+ENTRYPOINT ["/usr/local/bin/sixm-test-rooms"]
